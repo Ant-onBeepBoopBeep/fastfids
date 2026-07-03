@@ -1,5 +1,6 @@
 import logging
 import re
+import shutil
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -7,6 +8,8 @@ from pathlib import Path
 import yt_dlp
 
 import tiktok_photo
+
+_FFMPEG = bool(shutil.which("ffmpeg"))
 
 logger = logging.getLogger(__name__)
 
@@ -120,8 +123,18 @@ class VideoDownloader:
 
     def _download_youtube(self, uid: str, url: str) -> DownloadResult:
         out_tpl = str(self.temp_dir / f"{uid}.%(ext)s")
+
+        if _FFMPEG:
+            # Best quality: separate video+audio streams merged by FFmpeg
+            fmt = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best"
+        else:
+            # No FFmpeg: pre-merged stream only (max 720p on YouTube)
+            fmt = "best[ext=mp4]/best"
+            logger.warning("ffmpeg not found — YouTube quality limited to 720p")
+
         opts = {
-            "format": "best[ext=mp4]/best",
+            "format": fmt,
+            "merge_output_format": "mp4",
             "outtmpl": out_tpl,
             "quiet": True,
             "no_warnings": True,
