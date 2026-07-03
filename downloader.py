@@ -32,8 +32,8 @@ def is_supported_url(url: str) -> bool:
 @dataclass
 class DownloadResult:
     media_type: str          # "video" | "photos"
-    video_path: str | None   # set when media_type == "video"
-    photo_paths: list[str]   # set when media_type == "photos"
+    video_path: str | None
+    photo_paths: list[str]
     uid: str
     width: int | None = None
     height: int | None = None
@@ -51,34 +51,34 @@ class VideoDownloader:
     def __init__(self, temp_dir: Path) -> None:
         self.temp_dir = temp_dir
 
-    # ------------------------------------------------------------------ #
-    # Public                                                               #
-    # ------------------------------------------------------------------ #
-
     def download(self, url: str) -> DownloadResult:
         uid = uuid.uuid4().hex
-
-        # Resolve TikTok short links so we can detect /photo/ before yt-dlp tries
         resolved = self._maybe_resolve_short(url)
 
-        if tiktok_photo.is_tiktok_photo_url(resolved):
-            logger.info("TikTok photo slideshow: %s", resolved)
-            return self._download_tiktok_photos(uid, url)
+        # All TikTok content goes through tikwm API (bypasses IP blocks)
+        if tiktok_photo.is_tiktok_url(resolved):
+            if tiktok_photo.is_tiktok_photo_url(resolved):
+                logger.info("TikTok photo: %s", resolved)
+                return self._download_tiktok_photos(uid, url)
+            else:
+                logger.info("TikTok video via tikwm: %s", resolved)
+                return self._download_tiktok_video(uid, url)
 
-        logger.info("yt-dlp download: %s", url)
-        return self._download_video(uid, url)
+        # YouTube → yt-dlp (no IP block issues)
+        logger.info("YouTube via yt-dlp: %s", url)
+        return self._download_youtube(uid, url)
 
     # ------------------------------------------------------------------ #
-    # TikTok photo slideshow → download images directly                   #
+    # TikTok photo slideshow                                               #
     # ------------------------------------------------------------------ #
 
     def _download_tiktok_photos(self, uid: str, url: str) -> DownloadResult:
         image_urls, _music_url = tiktok_photo.fetch_slideshow(url)
         if not image_urls:
-            raise RuntimeError("TikTok slideshow returned no images")
+            raise RuntimeError("tikwm returned no images")
 
         photo_paths: list[str] = []
-        for i, img_url in enumerate(image_urls[:10]):   # Telegram album limit
+        for i, img_url in enumerate(image_urls[:10]):
             ext = self._guess_ext(img_url, default="jpg")
             dest = self.temp_dir / f"{uid}_img{i:03d}.{ext}"
             try:
@@ -86,10 +86,10 @@ class VideoDownloader:
                 photo_paths.append(str(dest))
                 logger.info("Image %d/%d downloaded", i + 1, len(image_urls))
             except Exception as exc:
-                logger.warning("Image %d download failed: %s", i, exc)
+                logger.warning("Image %d failed: %s", i, exc)
 
         if not photo_paths:
-            raise RuntimeError("All TikTok image downloads failed")
+            raise RuntimeError("All image downloads failed")
 
         return DownloadResult(
             media_type="photos",
@@ -99,13 +99,28 @@ class VideoDownloader:
         )
 
     # ------------------------------------------------------------------ #
-    # Single video via yt-dlp                                             #
+    # TikTok video via tikwm                                               #
     # ------------------------------------------------------------------ #
 
-    def _download_video(self, uid: str, url: str) -> DownloadResult:
+    def _download_tiktok_video(self, uid: str, url: str) -> DownloadResult:
+        video_url = tiktok_photo.fetch_video_url(url)
+        dest = self.temp_dir / f"{uid}.mp4"
+        tiktok_photo.download_file(video_url, dest)
+
+        return DownloadResult(
+            media_type="video",
+            video_path=str(dest),
+            photo_paths=[],
+            uid=uid,
+        )
+
+    # ------------------------------------------------------------------ #
+    # YouTube via yt-dlp                                                   #
+    # ------------------------------------------------------------------ #
+
+    def _download_youtube(self, uid: str, url: str) -> DownloadResult:
         out_tpl = str(self.temp_dir / f"{uid}.%(ext)s")
         opts = {
-            # Prefer pre-merged mp4 — no FFmpeg needed on the server
             "format": "best[ext=mp4]/best",
             "outtmpl": out_tpl,
             "quiet": True,
@@ -119,7 +134,6 @@ class VideoDownloader:
             raw = ydl.prepare_filename(info)
 
         video_path = self._resolve_video(raw, uid)
-        thumb_path = self._find_thumb(uid)
 
         return DownloadResult(
             media_type="video",
@@ -129,7 +143,6 @@ class VideoDownloader:
             width=info.get("width"),
             height=info.get("height"),
             duration=info.get("duration"),
-            _cleanup_paths=[thumb_path] if thumb_path else [],
         )
 
     # ------------------------------------------------------------------ #
@@ -157,13 +170,6 @@ class VideoDownloader:
             return str(candidates[0])
         raise FileNotFoundError(f"Video not found (uid={uid})")
 
-    def _find_thumb(self, uid: str) -> str | None:
-        for ext in ("jpg", "jpeg", "png", "webp"):
-            p = self.temp_dir / f"{uid}.{ext}"
-            if p.exists():
-                return str(p)
-        return None
-
     def _guess_ext(self, url: str, default: str) -> str:
         m = re.search(r"\.(jpg|jpeg|png|webp|mp3|m4a|aac)", url, re.IGNORECASE)
         return m.group(1).lower() if m else default
@@ -176,4 +182,3 @@ class VideoDownloader:
                 "Chrome/125.0.0.0 Safari/537.36"
             )
         }
-
