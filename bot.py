@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 from dotenv import load_dotenv
-from telegram import Update, InlineQueryResultVideo, InputMediaPhoto
+from telegram import Update, InlineQueryResultCachedVideo, InputMediaPhoto
 from telegram.constants import ChatAction, ParseMode
 from telegram.ext import (
     Application,
@@ -16,7 +16,6 @@ from telegram.ext import (
 )
 
 from downloader import VideoDownloader, DownloadResult, extract_url, is_supported_url
-from file_server import FileServer
 
 load_dotenv()
 
@@ -27,8 +26,8 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-SERVER_URL = os.getenv("SERVER_URL", "").rstrip("/")
-SERVER_PORT = int(os.getenv("SERVER_PORT", "8080"))
+# Private channel where bot is admin — used to cache file_ids for inline mode
+STORAGE_CHANNEL_ID = os.getenv("STORAGE_CHANNEL_ID", "")
 
 TEMP_DIR = Path("temp_videos")
 TEMP_DIR.mkdir(exist_ok=True)
@@ -36,6 +35,9 @@ TEMP_DIR.mkdir(exist_ok=True)
 downloader = VideoDownloader(temp_dir=TEMP_DIR)
 
 CAPTION = "@fastvidsbot"
+
+# In-memory cache: url -> telegram file_id
+_file_id_cache: dict[str, str] = {}
 
 
 # --------------------------------------------------------------------------- #
@@ -67,7 +69,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if result.media_type == "photos":
             await _send_photos(update, result, url)
         else:
-            await _send_video(update, result)
+            sent = await _send_video(update, result)
+            # Cache file_id for future inline use
+            if sent and sent.video:
+                _file_id_cache[url] = sent.video.file_id
+                logger.info("Cached file_id for %s", url)
 
     except Exception as e:
         logger.error("Download failed for %s: %s", url, e)
@@ -105,9 +111,9 @@ async def _send_photos(
             fh.close()
 
 
-async def _send_video(update: Update, result: DownloadResult) -> None:
+async def _send_video(update: Update, result: DownloadResult):
     with open(result.video_path, "rb") as fh:
-        await update.message.reply_video(
+        return await update.message.reply_video(
             video=fh,
             caption=CAPTION,
             duration=result.duration,
@@ -119,6 +125,10 @@ async def _send_video(update: Update, result: DownloadResult) -> None:
         )
 
 
+# --------------------------------------------------------------------------- #
+# Inline handler                                                               #
+# --------------------------------------------------------------------------- #
+
 async def handle_inline(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.inline_query.query.strip()
     if not query:
@@ -128,7 +138,7 @@ async def handle_inline(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not url or not is_supported_url(url):
         return
 
-    if not SERVER_URL:
+    if not STORAGE_CHANNEL_ID:
         await update.inline_query.answer(
             results=[],
             switch_pm_text="Отправь ссылку в личку — скачаю без потери качества",
@@ -137,31 +147,17 @@ async def handle_inline(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
-    result: DownloadResult | None = None
     try:
-        result = await asyncio.get_event_loop().run_in_executor(
-            None, downloader.download, url
-        )
+        file_id = await _get_or_upload_file_id(url, context)
 
-        video_ext = Path(result.video_path).suffix.lstrip(".")
-        video_url = f"{SERVER_URL}/video/{result.uid}.{video_ext}"
-        thumb_url = video_url
-
-        inline_result = InlineQueryResultVideo(
-            id=result.uid,
-            video_url=video_url,
-            mime_type="video/mp4",
-            thumbnail_url=thumb_url,
+        result = InlineQueryResultCachedVideo(
+            id=url,
+            video_file_id=file_id,
             title="Видео",
             caption=CAPTION,
-            video_duration=result.duration,
-            video_width=result.width,
-            video_height=result.height,
         )
 
-        await update.inline_query.answer(results=[inline_result], cache_time=0)
-        asyncio.get_event_loop().call_later(600, result.cleanup)
-        result = None
+        await update.inline_query.answer(results=[result], cache_time=300)
 
     except Exception as e:
         logger.error("Inline failed for %s: %s", url, e)
@@ -171,22 +167,56 @@ async def handle_inline(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             switch_pm_parameter="inline_error",
             cache_time=0,
         )
+
+
+async def _get_or_upload_file_id(url: str, context: ContextTypes.DEFAULT_TYPE) -> str:
+    """Return cached file_id or download video, upload to storage channel, cache and return."""
+    if url in _file_id_cache:
+        logger.info("Cache hit for %s", url)
+        return _file_id_cache[url]
+
+    # Download video
+    result = await asyncio.get_event_loop().run_in_executor(
+        None, downloader.download, url
+    )
+
+    try:
+        # Upload to storage channel to get a permanent file_id
+        with open(result.video_path, "rb") as fh:
+            msg = await context.bot.send_video(
+                chat_id=STORAGE_CHANNEL_ID,
+                video=fh,
+                caption=CAPTION,
+                supports_streaming=True,
+                write_timeout=180,
+                read_timeout=60,
+            )
+
+        file_id = msg.video.file_id
+        _file_id_cache[url] = file_id
+        logger.info("Uploaded to storage channel, cached file_id for %s", url)
+        return file_id
+
     finally:
-        if result:
-            result.cleanup()
-
-
-async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    logger.error("Unhandled exception", exc_info=context.error)
+        result.cleanup()
 
 
 # --------------------------------------------------------------------------- #
 # Entry point                                                                  #
 # --------------------------------------------------------------------------- #
 
+async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    logger.error("Unhandled exception", exc_info=context.error)
+
+
 async def run() -> None:
     if not BOT_TOKEN:
         raise ValueError("BOT_TOKEN не задан в .env")
+
+    if STORAGE_CHANNEL_ID:
+        logger.info("Inline mode ON — storage channel: %s", STORAGE_CHANNEL_ID)
+    else:
+        logger.info("STORAGE_CHANNEL_ID not set — inline redirects to DM")
 
     app = (
         Application.builder()
@@ -201,14 +231,6 @@ async def run() -> None:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(InlineQueryHandler(handle_inline))
     app.add_error_handler(handle_error)
-
-    file_server: FileServer | None = None
-    if SERVER_URL:
-        file_server = FileServer(temp_dir=TEMP_DIR, port=SERVER_PORT)
-        await file_server.start()
-        logger.info("Inline mode ON — public URL: %s", SERVER_URL)
-    else:
-        logger.info("SERVER_URL not set — inline redirects to DM")
 
     async with app:
         await app.start()
@@ -231,8 +253,6 @@ async def run() -> None:
         finally:
             await app.updater.stop()
             await app.stop()
-            if file_server:
-                await file_server.stop()
 
 
 if __name__ == "__main__":
