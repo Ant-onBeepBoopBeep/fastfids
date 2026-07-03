@@ -105,22 +105,12 @@ class VideoDownloader:
     def _download_video(self, uid: str, url: str) -> DownloadResult:
         out_tpl = str(self.temp_dir / f"{uid}.%(ext)s")
         opts = {
-            "format": (
-                "bestvideo[ext=mp4]+bestaudio[ext=m4a]"
-                "/bestvideo+bestaudio"
-                "/best"
-            ),
+            # Prefer pre-merged mp4 — no FFmpeg needed on the server
+            "format": "best[ext=mp4]/best",
             "outtmpl": out_tpl,
-            "merge_output_format": "mp4",
-            "writethumbnail": True,
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
-            "postprocessors": [
-                {"key": "FFmpegVideoConvertor", "preferedformat": "mp4"},
-                {"key": "FFmpegThumbnailsConvertor", "format": "jpg"},
-            ],
-            "format_sort": ["res:2160", "fps", "codec:h264"],
             "http_headers": self._ua_headers(),
         }
 
