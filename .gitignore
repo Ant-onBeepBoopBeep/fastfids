@@ -1,0 +1,7 @@
+venv/
+__pycache__/
+*.pyc
+.env
+temp_videos/
+bot.log
+bot_err.log
